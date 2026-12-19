@@ -1,0 +1,11 @@
+mod umin;
+
+fn ping(c: &mut UminContext) = c.json_ok(r#"{"message":"pong"}"#)
+
+fn main() -> i32 {
+    let mut r = Umin::default()
+    r.get("/ping", ping)
+    let rc = r.run(8080u16)
+    r.release()
+    return rc
+}

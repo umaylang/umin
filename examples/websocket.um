@@ -1,0 +1,14 @@
+mod umin;
+
+fn ws_handler(c: &mut UminContext) {
+    let _ = c.ws_upgrade()
+}
+
+fn main() -> i32 {
+    let mut r = Umin::default()
+    r.get("/ws", ws_handler)
+    println("Umin WebSocket example listening on 8080")
+    let rc = r.run(8080u16)
+    r.release()
+    return rc
+}

@@ -1,0 +1,9 @@
+[package]
+name = "umin"
+version = "0.1.0"
+edition = "2026"
+description = "High-performance Gin-inspired web framework for the UMAY programming language"
+repository = "https://github.com/umaylang/umin"
+license = "MIT OR Apache-2.0"
+
+[dependencies]

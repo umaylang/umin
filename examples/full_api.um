@@ -1,0 +1,78 @@
+mod umin;
+
+#[derive(Json, Default)]
+struct Item {
+    name: Bytes,
+    count: i64,
+}
+
+fn post_header(c: &mut UminContext) {
+    c.next()
+    c.set_header_str("X-Powered-By", "umin")
+}
+
+fn api_auth(c: &mut UminContext) {
+    let Option::Some(tok) = c.bearer_token() else {
+        return c.abort_with_json(401, "missing bearer token")
+    }
+    if tok.is_empty() {
+        return c.abort_with_json(401, "empty token")
+    }
+    c.set_str("user", tok)
+    c.set_i64("uid", 7i64)
+}
+
+fn health(c: &mut UminContext) = c.json_ok(r#"{"ok":true}"#)
+
+fn get_me(c: &mut UminContext) {
+    let mut item = Item::default()
+    item.name = c.get_str("user").unwrap_or(Bytes::from_str("anon"))
+    item.count = c.get_i64("uid").unwrap_or(0i64)
+    c.set_cookie("session_seen", Bytes::from_str("1"), 3600i64)
+    c.json(200, item.to_json())
+}
+
+fn get_user(c: &mut UminContext) {
+    let id = c.param("id")
+    let j = JsonOut::new()
+        .begin_object()
+        .key("id")
+        .string(id)
+        .key("pattern")
+        .string(c.full_path())
+        .end_object()
+    c.json(200, j.bytes())
+}
+
+fn create_item(c: &mut UminContext) {
+    let body = c.body()
+    let Option::Some(item) = Item::from_json(&body) else {
+        return c.json_error(400, "invalid json")
+    }
+    c.json(201, item.to_json())
+}
+
+fn custom_404(c: &mut UminContext) = c.json_error(404, "route not found")
+
+fn custom_405(c: &mut UminContext) = c.json_error(405, "method not allowed")
+
+fn boom(_c: &mut UminContext) = panic("handler exploded" as *const u8)
+
+fn main() -> i32 {
+    let mut r = Umin::default()
+    r.use_mw(umin_trace)
+    r.use_mw(post_header)
+    r.use_mw_prefix("/api/v1", api_auth)
+    r.get("/health", health)
+    r.get("/boom", boom)
+    // Register `:id` before static `/me` to showcase route priority.
+    r.group_get("/api/v1", "/users/:id", get_user)
+    r.group_get("/api/v1", "/users/me", get_me)
+    r.group_post("/api/v1", "/items", create_item)
+    r.no_route(custom_404)
+    r.no_method(custom_405)
+    println("Umin full API listening on 8080")
+    let rc = r.run(8080u16)
+    r.release()
+    return rc
+}

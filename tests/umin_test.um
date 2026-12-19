@@ -1,0 +1,140 @@
+mod umin;
+
+#[derive(Json, Default)]
+struct Item {
+    name: Bytes,
+    count: i64,
+}
+
+fn post_header(c: &mut UminContext) {
+    c.next()
+    c.set_header_str("X-Umin", "ok")
+}
+
+fn auth_mw(c: &mut UminContext) {
+    let Option::Some(tok) = c.bearer_token() else {
+        return c.abort_with_json(401, "missing bearer")
+    }
+    c.set_str("user", tok)
+    c.set_i64("uid", 42i64)
+}
+
+fn health(c: &mut UminContext) = c.json_ok(r#"{"ok":true}"#)
+
+fn get_me(c: &mut UminContext) {
+    let mut item = Item::default()
+    item.name = c.must_get_str("user")
+    item.count = c.get_i64("uid").unwrap_or(0i64)
+    c.set_cookie("seen", Bytes::from_str("1"), 60i64)
+    c.json(200, item.to_json())
+}
+
+fn get_user(c: &mut UminContext) {
+    let id = c.param("id")
+    let j = JsonOut::new()
+        .begin_object()
+        .key("id")
+        .string(id)
+        .key("pattern")
+        .string(c.full_path())
+        .end_object()
+    c.json(200, j.bytes())
+}
+
+fn create_item(c: &mut UminContext) {
+    let body = c.body()
+    let Option::Some(item) = Item::from_json(&body) else {
+        return c.json_error(400, "bad json")
+    }
+    c.json(201, item.to_json())
+}
+
+fn boom(_c: &mut UminContext) = panic("kaboom" as *const u8)
+
+fn custom_404(c: &mut UminContext) = c.json_error(404, "custom 404")
+
+fn custom_405(c: &mut UminContext) = c.json_error(405, "custom 405")
+
+fn main() -> i32 {
+    let mut r = Umin::default()
+    r.use_mw(umin_trace)
+    r.use_mw(post_header)
+    r.use_mw_prefix("/api/v1", auth_mw)
+    r.get("/health", health)
+    r.get("/boom", boom)
+    r.group_get("/api/v1", "/users/:id", get_user)
+    r.group_get("/api/v1", "/users/me", get_me)
+    r.group_post("/api/v1", "/items", create_item)
+    r.no_route(custom_404)
+    r.no_method(custom_405)
+
+    // 1. Health (scoped auth does NOT fire)
+    let r1 = r.handle_raw(Bytes::from_str("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+    if r1.status() != 200 || !r1.body().equals_str(r#"{"ok":true}"#) {
+        println("FAIL r1 health")
+        return 1
+    }
+
+    // 2. HEAD auto-dispatch (200, empty body)
+    let r2 = r.handle_raw(Bytes::from_str("HEAD /health HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+    if r2.status() != 200 || !r2.body().is_empty() {
+        println("FAIL r2 head")
+        return 2
+    }
+
+    // 3. Scoped middleware blocks unauthenticated /api/v1
+    let r3 = r.handle_raw(Bytes::from_str("GET /api/v1/users/me HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+    if r3.status() != 401 {
+        println("FAIL r3 auth 401")
+        return 3
+    }
+
+    // 4. Priority route: static /users/me beats :id + KV store + Default + Json
+    let r4 = r.handle_raw(Bytes::from_str("GET /api/v1/users/me HTTP/1.1\r\nAuthorization: Bearer agno\r\n\r\n"))
+    if r4.status() != 200 || !r4.body().equals_str(r#"{"name":"agno","count":42}"#) {
+        println("FAIL r4 priority/me")
+        return 4
+    }
+
+    // 5. Dynamic param + full_path()
+    let r5 = r.handle_raw(Bytes::from_str("GET /api/v1/users/99 HTTP/1.1\r\nAuthorization: Bearer agno\r\n\r\n"))
+    if r5.status() != 200 || !r5.body().equals_str(r#"{"id":"99","pattern":"/api/v1/users/:id"}"#) {
+        println("FAIL r5 param")
+        return 5
+    }
+
+    // 6. Custom 404 & 405
+    let r6 = r.handle_raw(Bytes::from_str("GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+    if r6.status() != 404 || r6.body().find_slice(Bytes::from_str("custom 404"), 0usize).is_none() {
+        println("FAIL r6 404")
+        return 6
+    }
+    let r7 = r.handle_raw(Bytes::from_str("POST /health HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+    if r7.status() != 405 || r7.body().find_slice(Bytes::from_str("custom 405"), 0usize).is_none() {
+        println("FAIL r7 405")
+        return 7
+    }
+
+    // 7. In-process panic recovery returns 500 and keeps engine alive
+    let r8 = r.handle_raw(Bytes::from_str("GET /boom HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+    if r8.status() != 500 {
+        println("FAIL r8 panic 500")
+        return 8
+    }
+    let r9 = r.handle_raw(Bytes::from_str("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+    if r9.status() != 200 {
+        println("FAIL r9 after panic")
+        return 9
+    }
+
+    // 8. JSON POST round-trip
+    let r10 = r.handle_raw(Bytes::from_str("POST /api/v1/items HTTP/1.1\r\nAuthorization: Bearer agno\r\nContent-Type: application/json\r\nContent-Length: 26\r\n\r\n{{\"name\":\"umin\",\"count\":10}}"))
+    if r10.status() != 201 || !r10.body().equals_str(r#"{"name":"umin","count":10}"#) {
+        println("FAIL r10 post json")
+        return 10
+    }
+
+    r.release()
+    println("ALL 10 UMIN TESTS PASSED")
+    return 0
+}

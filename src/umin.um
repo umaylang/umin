@@ -1,0 +1,1275 @@
+// Umin: High-performance, zero-dependency, Gin-inspired web framework for UMAY.
+//
+// Drop-in Go/Gin design:
+// - `Umin::new()` (bare engine) and `Umin::default()` (logger + CORS + security
+//   headers + request ID + 64 KiB body limit + panic recovery)
+// - Onion middleware via `c.next()`, prefix-scoped middleware (`use_mw_prefix`),
+//   and backward-compatible flat middleware
+// - Priority routing (static > `:param` > `*`), automatic `HEAD` -> `GET`,
+//   custom `no_route` (404) & `no_method` (405), and `c.full_path()`
+// - Per-request KV store, cookies, multipart uploads, WebSocket upgrade, JSON
+//   helpers, structured JSON logging, and W3C OTel trace propagation
+// - Runners: `run(port)` (Linux O(1) epoll + poll fallback), `run_poll`,
+//   `run_fork`, `run_h2` (HTTP/2 HPACK multiplexed), and `handle_raw` for tests.
+
+pub struct UminKv {
+    key: Bytes,
+    val: Bytes,
+}
+
+pub struct UminMw {
+    prefix: Bytes,
+    func: *const u8,
+}
+
+pub struct UminRoute {
+    method: Bytes,
+    pattern: Bytes,
+    handler: *const u8,
+}
+
+pub struct UminPollConn {
+    fd: isize,
+    buf: *mut u8,
+    len: usize,
+    last_ms: i64,
+}
+
+pub struct UminContext {
+    req: Request,
+    res: Response,
+    aborted: bool,
+    next_called: bool,
+    engine_ptr: *const u8,
+    mw_index: usize,
+    matched_handler: *const u8,
+    full_pattern: Bytes,
+    kv_ptr: *mut u8,
+    kv_len: usize,
+    kv_cap: usize,
+}
+
+impl UminContext {
+    pub fn new(req: Request) -> UminContext = UminContext {
+        req,
+        res: Response::new(200),
+        aborted: false,
+        next_called: false,
+        engine_ptr: unsafe { 0 as *const u8 },
+        mw_index: 0usize,
+        matched_handler: unsafe { 0 as *const u8 },
+        full_pattern: Bytes::from_str(""),
+        kv_ptr: unsafe { 0 as *mut u8 },
+        kv_len: 0usize,
+        kv_cap: 0usize,
+    }
+
+    pub fn free_kv(&mut self) {
+        if self.kv_cap > 0usize && unsafe { self.kv_ptr as usize } != 0usize {
+            dealloc(self.kv_ptr)
+            self.kv_ptr = unsafe { 0 as *mut u8 }
+            self.kv_len = 0usize
+            self.kv_cap = 0usize
+        }
+    }
+
+    // ---- Request accessors -------------------------------------------------
+
+    pub fn method(&self) -> Bytes = self.req.method()
+
+    pub fn path(&self) -> Bytes = self.req.path()
+
+    pub fn full_path(&self) -> Bytes = self.full_pattern
+
+    pub fn method_is(&self, name: &str) -> bool = self.req.method().equals_str(name)
+
+    pub fn path_is(&self, target: &str) -> bool = self.req.path().equals_str(target)
+
+    pub fn param(&self, name: &str) -> Bytes = self.req.param(name)
+
+    pub fn param_i64(&self, name: &str) -> Option<i64> {
+        let n = parse_decimal(self.req.param(name))
+        if n < 0i64 {
+            return Option::None
+        }
+        return Option::Some(n)
+    }
+
+    pub fn query(&self, name: &str) -> Option<Bytes> = self.req.query_param(name)
+
+    pub fn default_query(&self, name, fallback: &str) -> Bytes =
+        self.req.query_param(name).unwrap_or(Bytes::from_str(fallback))
+
+    pub fn query_i64(&self, name: &str) -> Option<i64> {
+        let Option::Some(raw) = self.req.query_param(name) else {
+            return Option::None
+        }
+        let n = parse_decimal(raw)
+        if n < 0i64 {
+            return Option::None
+        }
+        return Option::Some(n)
+    }
+
+    pub fn header(&self, name: &str) -> Option<Bytes> = self.req.header(name)
+
+    pub fn get_header(&self, name: &str) -> Bytes =
+        self.req.header(name).unwrap_or(Bytes::from_str(""))
+
+    pub fn header_or(&self, name, fallback: &str) -> Bytes =
+        self.req.header(name).unwrap_or(Bytes::from_str(fallback))
+
+    pub fn form(&self, name: &str) -> Option<Bytes> = self.req.form(name)
+
+    pub fn body(&self) -> Bytes = self.req.body()
+
+    pub fn cookie(&self, name: &str) -> Option<Bytes> = self.req.cookie(name)
+
+    pub fn client_ip(&self) -> Bytes {
+        match self.req.header("x-forwarded-for") {
+            Option::Some(v) => {
+                let end = match v.find_byte(',' as u8, 0usize) {
+                    Option::Some(idx) => idx,
+                    Option::None => v.len,
+                }
+                return trim(v.prefix(end))
+            }
+            Option::None => {}
+        }
+        return self.req.header("x-real-ip").unwrap_or(Bytes::from_str("127.0.0.1"))
+    }
+
+    pub fn bearer_token(&self) -> Option<Bytes> {
+        let Option::Some(auth) = self.req.header("authorization") else {
+            return Option::None
+        }
+        let t = trim(auth)
+        if t.len <= 7usize || !t.starts_with_str("Bearer ") {
+            return Option::None
+        }
+        return Option::Some(trim(t.from(7usize)))
+    }
+
+    pub fn is_json(&self) -> bool {
+        let Option::Some(ct) = self.req.header("content-type") else {
+            return false
+        }
+        return ct.find_slice(Bytes::from_str("application/json"), 0usize).is_some()
+    }
+
+    pub fn accepts_json(&self) -> bool {
+        let Option::Some(a) = self.req.header("accept") else {
+            return false
+        }
+        return a.find_slice(Bytes::from_str("application/json"), 0usize).is_some()
+    }
+
+    // ---- JSON & Multipart helpers -----------------------------------------
+
+    pub fn json_field(&self, key: &str) -> Json {
+        let b = self.req.body()
+        return json_field(&b, key)
+    }
+
+    pub fn json_str_field(&self, key: &str) -> Option<Bytes> {
+        return match self.json_field(key) {
+            Json::Text(s) => Option::Some(s),
+            _ => Option::None,
+        }
+    }
+
+    pub fn json_i64_field(&self, key: &str) -> Option<i64> {
+        return match self.json_field(key) {
+            Json::Number(n) => Option::Some(json_number_as_i64(n)),
+            _ => Option::None,
+        }
+    }
+
+    pub fn json_bool_field(&self, key: &str) -> Option<bool> {
+        return match self.json_field(key) {
+            Json::Bool(b) => Option::Some(b),
+            _ => Option::None,
+        }
+    }
+
+    pub fn multipart_part(&self, field: &str) -> Option<MultipartPart> =
+        multipart_part(&self.req, field)
+
+    pub fn multipart_file(&self, field: &str) -> Option<MultipartPart> =
+        multipart_file(&self.req, field)
+
+    pub fn multipart_count(&self) -> usize = multipart_count(&self.req)
+
+    // ---- Per-request KV store ---------------------------------------------
+
+    pub fn set_str(&mut self, key: &str, val: Bytes) {
+        let kb = Bytes::from_str(key)
+        let elem = sizeof(UminKv)
+        let mut i: usize = 0usize
+        while i < self.kv_len {
+            let entry = unsafe { *((self.kv_ptr as usize + i * elem) as *const UminKv) }
+            if entry.key.equals(&kb) {
+                unsafe {
+                    let wptr = (self.kv_ptr as usize + i * elem) as *mut UminKv
+                    *wptr = UminKv { key: kb, val }
+                }
+                return
+            }
+            i = i + 1usize
+        }
+        if self.kv_len >= self.kv_cap {
+            let new_cap = if self.kv_cap == 0usize { 8usize } else { self.kv_cap * 2usize }
+            let fresh = alloc(new_cap * elem)
+            if self.kv_len > 0usize {
+                unsafe { copy_bytes(self.kv_ptr, fresh, self.kv_len * elem) }
+                dealloc(self.kv_ptr)
+            }
+            self.kv_ptr = fresh
+            self.kv_cap = new_cap
+        }
+        unsafe {
+            let wptr = (self.kv_ptr as usize + self.kv_len * elem) as *mut UminKv
+            *wptr = UminKv { key: kb, val }
+        }
+        self.kv_len = self.kv_len + 1usize
+    }
+
+    pub fn set_str_lit(&mut self, key, val: &str) = self.set_str(key, Bytes::from_str(val))
+
+    pub fn get_str(&self, key: &str) -> Option<Bytes> {
+        let kb = Bytes::from_str(key)
+        let elem = sizeof(UminKv)
+        let mut i: usize = 0usize
+        while i < self.kv_len {
+            let entry = unsafe { *((self.kv_ptr as usize + i * elem) as *const UminKv) }
+            if entry.key.equals(&kb) {
+                return Option::Some(entry.val)
+            }
+            i = i + 1usize
+        }
+        return Option::None
+    }
+
+    pub fn must_get_str(&self, key: &str) -> Bytes {
+        let Option::Some(v) = self.get_str(key) else {
+            panic("umin: missing context key" as *const u8)
+            return Bytes::from_str("")
+        }
+        return v
+    }
+
+    pub fn has_key(&self, key: &str) -> bool = self.get_str(key).is_some()
+
+    pub fn set_i64(&mut self, key: &str, value: i64) {
+        let buf = alloc(24usize)
+        let mut off: usize = 0usize
+        let mut mag = value
+        if value < 0i64 {
+            unsafe { write_byte(buf, '-' as u8) }
+            off = 1usize
+            mag = -value
+        }
+        let n = put_decimal(buf, off, mag as usize)
+        self.set_str(key, Bytes::view(buf as *const u8, n))
+    }
+
+    pub fn get_i64(&self, key: &str) -> Option<i64> {
+        let Option::Some(raw) = self.get_str(key) else {
+            return Option::None
+        }
+        if raw.len == 0usize {
+            return Option::None
+        }
+        if raw.get(0usize) == '-' as u8 {
+            let n = parse_decimal(raw.from(1usize))
+            if n < 0i64 {
+                return Option::None
+            }
+            return Option::Some(-n)
+        }
+        let n = parse_decimal(raw)
+        if n < 0i64 {
+            return Option::None
+        }
+        return Option::Some(n)
+    }
+
+    // ---- Response writers --------------------------------------------------
+
+    pub fn status(&mut self, code: i32) {
+        self.res = Response {
+            status: code,
+            content_type: self.res.content_type,
+            headers: self.res.headers,
+            body: self.res.body,
+        }
+    }
+
+    pub fn set_header(&mut self, name: &str, value: Bytes) {
+        self.res = self.res.with_header(name, value)
+    }
+
+    pub fn set_header_str(&mut self, name, value: &str) {
+        self.res = self.res.with_header(name, Bytes::from_str(value))
+    }
+
+    pub fn set_cookie(&mut self, name: &str, value: Bytes, max_age: i64) {
+        let line = cookie_header(name, &value, max_age)
+        self.res = self.res.with_header("Set-Cookie", line)
+    }
+
+    pub fn clear_cookie(&mut self, name: &str) =
+        self.set_cookie(name, Bytes::from_str(""), 0i64)
+
+    pub fn data(&mut self, status: i32, content_type: &str, body: Bytes) {
+        self.res = Response {
+            status,
+            content_type: Bytes::from_str(content_type),
+            headers: self.res.headers,
+            body,
+        }
+    }
+
+    pub fn text(&mut self, status: i32, body: &str) =
+        self.data(status, "text/plain; charset=utf-8", Bytes::from_str(body))
+
+    pub fn text_bytes(&mut self, status: i32, body: Bytes) =
+        self.data(status, "text/plain; charset=utf-8", body)
+
+    pub fn html(&mut self, status: i32, body: &str) =
+        self.data(status, "text/html; charset=utf-8", Bytes::from_str(body))
+
+    pub fn html_bytes(&mut self, status: i32, body: Bytes) =
+        self.data(status, "text/html; charset=utf-8", body)
+
+    pub fn json(&mut self, status: i32, body: Bytes) =
+        self.data(status, "application/json; charset=utf-8", body)
+
+    pub fn json_str(&mut self, status: i32, body: &str) =
+        self.json(status, Bytes::from_str(body))
+
+    pub fn json_ok(&mut self, body: &str) = self.json_str(200, body)
+
+    pub fn json_error(&mut self, status: i32, message: &str) {
+        let j = JsonOut::new()
+            .begin_object()
+            .key("error")
+            .string(Bytes::from_str(message))
+            .end_object()
+        self.json(status, j.bytes())
+    }
+
+    pub fn no_content(&mut self, status: i32) {
+        self.res = Response {
+            status,
+            content_type: Bytes::from_str(""),
+            headers: self.res.headers,
+            body: Bytes::from_str(""),
+        }
+    }
+
+    pub fn redirect(&mut self, status: i32, location: &str) {
+        self.status(status)
+        self.set_header_str("Location", location)
+    }
+
+    pub fn ws_upgrade(&mut self) -> bool {
+        let Option::Some(res) = ws_upgrade_response(&self.req) else {
+            self.json_error(400, "invalid websocket upgrade")
+            return false
+        }
+        self.res = res
+        return true
+    }
+
+    // ---- Control flow / onion chain ---------------------------------------
+
+    pub fn abort(&mut self) {
+        self.aborted = true
+    }
+
+    pub fn abort_with_status(&mut self, status: i32) {
+        self.status(status)
+        self.aborted = true
+    }
+
+    pub fn abort_with_json(&mut self, status: i32, message: &str) {
+        self.json_error(status, message)
+        self.aborted = true
+    }
+
+    pub fn is_aborted(&self) -> bool = self.aborted
+
+    pub fn next(&mut self) {
+        self.next_called = true
+        if self.aborted || unsafe { self.engine_ptr as usize } == 0usize {
+            return
+        }
+        let app = unsafe { *(self.engine_ptr as *const Umin) }
+        let mw_elem = sizeof(UminMw)
+        let path = self.req.path()
+        while self.mw_index < app.mw_len {
+            let entry = unsafe { *((app.middlewares as usize + self.mw_index * mw_elem) as *const UminMw) }
+            self.mw_index = self.mw_index + 1usize
+            if entry.prefix.len == 0usize || path.starts_with(entry.prefix) {
+                let prev = self.next_called
+                self.next_called = false
+                let mw = unsafe { entry.func as *const fn(&mut UminContext) }
+                unsafe { (*mw)(self) }
+                if self.aborted || self.next_called {
+                    self.next_called = prev
+                    return
+                }
+                self.next_called = prev
+            }
+        }
+        if unsafe { self.matched_handler as usize } != 0usize {
+            let h = unsafe { self.matched_handler as *const fn(&mut UminContext) }
+            self.matched_handler = unsafe { 0 as *const u8 }
+            unsafe { (*h)(self) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Built-in middleware suite
+// ---------------------------------------------------------------------------
+
+pub fn umin_cors(c: &mut UminContext) {
+    c.set_header_str("Access-Control-Allow-Origin", "*")
+    c.set_header_str("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD")
+    c.set_header_str("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Request-Id, Traceparent")
+}
+
+pub fn umin_security_headers(c: &mut UminContext) {
+    c.set_header_str("X-Content-Type-Options", "nosniff")
+    c.set_header_str("X-Frame-Options", "DENY")
+    c.set_header_str("Referrer-Policy", "no-referrer")
+}
+
+pub fn umin_no_cache(c: &mut UminContext) {
+    c.set_header_str("Cache-Control", "no-store")
+}
+
+pub fn umin_request_id(c: &mut UminContext) {
+    match c.header("x-request-id") {
+        Option::Some(existing) => c.set_header("X-Request-Id", existing),
+        Option::None => {
+            let buf = alloc(24usize)
+            let now = monotonic_ms()
+            let n = put_decimal(buf, 0usize, (if now < 0i64 { 0i64 } else { now }) as usize)
+            c.set_header("X-Request-Id", Bytes::view(buf as *const u8, n))
+            dealloc(buf)
+        }
+    }
+}
+
+pub fn umin_body_limit_64k(c: &mut UminContext) {
+    if c.body().len >(HTTP_MAX_REQUEST as usize) {
+        c.abort_with_json(413, "payload too large")
+    }
+}
+
+pub fn umin_logger(c: &mut UminContext) {
+    let start = monotonic_ms()
+    c.next()
+    let mut elapsed = monotonic_ms() - start
+    if elapsed < 0i64 {
+        elapsed = 0i64
+    }
+    let j = JsonOut::new()
+        .begin_object()
+        .key("method")
+        .string(c.method())
+        .key("path")
+        .string(c.path())
+        .key("pattern")
+        .string(c.full_path())
+        .key("status")
+        .int(c.res.status as i64)
+        .key("ms")
+        .int(elapsed)
+        .end_object()
+    let b = j.bytes()
+    eprintln(unsafe { b.data as &str })
+    j.free()
+}
+
+pub fn umin_trace(c: &mut UminContext) {
+    let tp = match c.header("traceparent") {
+        Option::Some(existing) => {
+            if otel_parse_traceparent(existing).is_some() {
+                existing
+            } else {
+                otel_new_traceparent()
+            }
+        }
+        Option::None => otel_new_traceparent(),
+    }
+    match otel_parse_traceparent(tp) {
+        Option::Some(parsed) => {
+            c.set_str("trace_id", parsed.trace_id)
+            c.set_str("span_id", parsed.span_id)
+        }
+        Option::None => {}
+    }
+    c.set_header("traceparent", tp)
+    c.next()
+}
+
+// ---------------------------------------------------------------------------
+// Path joining & route priority
+// ---------------------------------------------------------------------------
+
+pub fn umin_join_path(prefix, path: &str) -> Bytes {
+    let p = Bytes::from_str(prefix)
+    let q = Bytes::from_str(path)
+    if p.len == 0usize {
+        return q
+    }
+    if q.len == 0usize {
+        return p
+    }
+    let mut p_len = p.len
+    while p_len > 0usize && p.get(p_len - 1usize) == '/' as u8 {
+        p_len = p_len - 1usize
+    }
+    let mut q_start: usize = 0usize
+    while q_start < q.len && q.get(q_start) == '/' as u8 {
+        q_start = q_start + 1usize
+    }
+    let tail_len = q.len - q_start
+    let total = p_len + 1usize + tail_len
+    let buf = alloc(total + 1usize)
+    unsafe {
+        copy_bytes(p.data as *mut u8, buf, p_len)
+        write_byte((buf as usize + p_len) as *mut u8, '/' as u8)
+        if tail_len > 0usize {
+            copy_bytes((q.data as usize + q_start) as *mut u8, (buf as usize + p_len + 1usize) as *mut u8, tail_len)
+        }
+        write_byte((buf as usize + total) as *mut u8, 0u8)
+    }
+    return Bytes::view(buf as *const u8, total)
+}
+
+pub fn umin_route_score(pattern: &Bytes) -> i32 {
+    let mut score: i32 = 1000
+    let mut p: usize = 0usize
+    while p < pattern.len {
+        let end = segment_end(pattern, p)
+        let seg = pattern.range(p, end)
+        if seg.equals_str("*") {
+            score = score - 500
+            break
+        } else if seg.len > 0usize && seg.get(0usize) == ':' as u8 {
+            score = score - 10
+        }
+        if end >= pattern.len {
+            break
+        }
+        p = end + 1usize
+    }
+    return score
+}
+
+// ---------------------------------------------------------------------------
+// Umin Engine
+// ---------------------------------------------------------------------------
+
+pub struct Umin {
+    routes: *mut u8,
+    route_len: usize,
+    route_cap: usize,
+    middlewares: *mut u8,
+    mw_len: usize,
+    mw_cap: usize,
+    no_route_handler: *const u8,
+    no_method_handler: *const u8,
+}
+
+impl Umin {
+    pub fn new() -> Umin = Umin {
+        routes: unsafe { 0 as *mut u8 },
+        route_len: 0usize,
+        route_cap: 0usize,
+        middlewares: unsafe { 0 as *mut u8 },
+        mw_len: 0usize,
+        mw_cap: 0usize,
+        no_route_handler: unsafe { 0 as *const u8 },
+        no_method_handler: unsafe { 0 as *const u8 },
+    }
+
+    // Mirrors Go's `gin.Default()`: logger + CORS + security headers + request ID + body limit.
+    pub fn default() -> Umin {
+        let mut r = Umin::new()
+        r.use_mw(umin_logger)
+        r.use_mw(umin_cors)
+        r.use_mw(umin_security_headers)
+        r.use_mw(umin_request_id)
+        r.use_mw(umin_body_limit_64k)
+        return r
+    }
+
+    pub fn route_count(&self) -> usize = self.route_len
+
+    pub fn middleware_count(&self) -> usize = self.mw_len
+
+    pub fn release(self) {
+        if self.route_cap > 0usize {
+            dealloc(self.routes)
+        }
+        if self.mw_cap > 0usize {
+            dealloc(self.middlewares)
+        }
+    }
+
+    pub fn use_mw_prefix(&mut self, prefix: &str, mw: fn(&mut UminContext)) {
+        let mut ptr = self.middlewares
+        let mut cap = self.mw_cap
+        let elem = sizeof(UminMw)
+        if self.mw_len >= cap {
+            let new_cap = if cap == 0usize { 8usize } else { cap * 2usize }
+            let fresh = alloc(new_cap * elem)
+            if self.mw_len > 0usize {
+                unsafe { copy_bytes(ptr, fresh, self.mw_len * elem) }
+                dealloc(ptr)
+            }
+            ptr = fresh
+            cap = new_cap
+        }
+        unsafe {
+            let slot = (ptr as usize + self.mw_len * elem) as *mut UminMw
+            *slot = UminMw {
+                prefix: Bytes::from_str(prefix),
+                func: mw as *const u8,
+            }
+        }
+        self.middlewares = ptr
+        self.mw_len = self.mw_len + 1usize
+        self.mw_cap = cap
+    }
+
+    pub fn use_mw(&mut self, mw: fn(&mut UminContext)) = self.use_mw_prefix("", mw)
+
+    pub fn no_route(&mut self, handler: fn(&mut UminContext)) {
+        self.no_route_handler = unsafe { handler as *const u8 }
+    }
+
+    pub fn no_method(&mut self, handler: fn(&mut UminContext)) {
+        self.no_method_handler = unsafe { handler as *const u8 }
+    }
+
+    pub fn handle_bytes(&mut self, method: &str, pattern: Bytes, handler: fn(&mut UminContext)) {
+        let mut ptr = self.routes
+        let mut cap = self.route_cap
+        let elem = sizeof(UminRoute)
+        if self.route_len >= cap {
+            let new_cap = if cap == 0usize { 16usize } else { cap * 2usize }
+            let fresh = alloc(new_cap * elem)
+            if self.route_len > 0usize {
+                unsafe { copy_bytes(ptr, fresh, self.route_len * elem) }
+                dealloc(ptr)
+            }
+            ptr = fresh
+            cap = new_cap
+        }
+        unsafe {
+            let slot = (ptr as usize + self.route_len * elem) as *mut UminRoute
+            *slot = UminRoute {
+                method: Bytes::from_str(method),
+                pattern,
+                handler: handler as *const u8,
+            }
+        }
+        self.routes = ptr
+        self.route_len = self.route_len + 1usize
+        self.route_cap = cap
+    }
+
+    pub fn handle(&mut self, method, pattern: &str, handler: fn(&mut UminContext)) =
+        self.handle_bytes(method, Bytes::from_str(pattern), handler)
+
+    pub fn get(&mut self, pattern: &str, handler: fn(&mut UminContext)) =
+        self.handle("GET", pattern, handler)
+
+    pub fn post(&mut self, pattern: &str, handler: fn(&mut UminContext)) =
+        self.handle("POST", pattern, handler)
+
+    pub fn put(&mut self, pattern: &str, handler: fn(&mut UminContext)) =
+        self.handle("PUT", pattern, handler)
+
+    pub fn patch(&mut self, pattern: &str, handler: fn(&mut UminContext)) =
+        self.handle("PATCH", pattern, handler)
+
+    pub fn delete(&mut self, pattern: &str, handler: fn(&mut UminContext)) =
+        self.handle("DELETE", pattern, handler)
+
+    pub fn options(&mut self, pattern: &str, handler: fn(&mut UminContext)) =
+        self.handle("OPTIONS", pattern, handler)
+
+    pub fn any(&mut self, pattern: &str, handler: fn(&mut UminContext)) =
+        self.handle("*", pattern, handler)
+
+    pub fn group_handle(&mut self, prefix, method, path: &str, handler: fn(&mut UminContext)) =
+        self.handle_bytes(method, umin_join_path(prefix, path), handler)
+
+    pub fn group_get(&mut self, prefix, path: &str, handler: fn(&mut UminContext)) =
+        self.group_handle(prefix, "GET", path, handler)
+
+    pub fn group_post(&mut self, prefix, path: &str, handler: fn(&mut UminContext)) =
+        self.group_handle(prefix, "POST", path, handler)
+
+    pub fn group_put(&mut self, prefix, path: &str, handler: fn(&mut UminContext)) =
+        self.group_handle(prefix, "PUT", path, handler)
+
+    pub fn group_patch(&mut self, prefix, path: &str, handler: fn(&mut UminContext)) =
+        self.group_handle(prefix, "PATCH", path, handler)
+
+    pub fn group_delete(&mut self, prefix, path: &str, handler: fn(&mut UminContext)) =
+        self.group_handle(prefix, "DELETE", path, handler)
+
+    pub fn group_any(&mut self, prefix, path: &str, handler: fn(&mut UminContext)) =
+        self.group_handle(prefix, "*", path, handler)
+
+    pub fn dispatch(&self, req: Request) -> Response {
+        let mut ctx = UminContext::new(req)
+        ctx.engine_ptr = unsafe { self as *const Umin as *const u8 }
+        let path = ctx.req.path()
+        let method = ctx.req.method()
+        let is_head = method.equals_str("HEAD")
+        let star = Bytes::from_str("*")
+        let get_b = Bytes::from_str("GET")
+        let mut path_seen = false
+        let mut best_score: i32 = -100000
+        let mut best_handler: *const u8 = unsafe { 0 as *const u8 }
+        let mut best_pattern = Bytes::from_str("")
+        let route_elem = sizeof(UminRoute)
+        let mut i: usize = 0usize
+        while i < self.route_len {
+            let r = unsafe { *((self.routes as usize + i * route_elem) as *const UminRoute) }
+            let none = r.pattern.prefix(0usize)
+            if match_path(&r.pattern, &path, &none).is_some() {
+                path_seen = true
+                let ok_m = r.method.equals(&star) || r.method.equals(&method) || (is_head && r.method.equals(&get_b))
+                if ok_m {
+                    let score = umin_route_score(&r.pattern)
+                    if score > best_score {
+                        best_score = score
+                        best_handler = r.handler
+                        best_pattern = r.pattern
+                    }
+                }
+            }
+            i = i + 1usize
+        }
+
+        if unsafe { best_handler as usize } != 0usize {
+            ctx.req.pattern = best_pattern
+            ctx.full_pattern = best_pattern
+            ctx.matched_handler = best_handler
+        } else if path_seen {
+            if unsafe { self.no_method_handler as usize } != 0usize {
+                ctx.matched_handler = self.no_method_handler
+            } else {
+                ctx.json_error(405, "method not allowed")
+                ctx.free_kv()
+                return ctx.res
+            }
+        } else {
+            if unsafe { self.no_route_handler as usize } != 0usize {
+                ctx.matched_handler = self.no_route_handler
+            } else {
+                ctx.json_error(404, "not found")
+                ctx.free_kv()
+                return ctx.res
+            }
+        }
+
+        ctx.next()
+        if is_head {
+            ctx.res = Response {
+                status: ctx.res.status,
+                content_type: ctx.res.content_type,
+                headers: ctx.res.headers,
+                body: Bytes::from_str(""),
+            }
+        }
+        ctx.free_kv()
+        return ctx.res
+    }
+
+    pub fn dispatch_safe(&self, req: Request) -> Response {
+        let env = alloc(512usize)
+        umay_ops_panic_arm(env)
+        if umay_ops_setjmp(env) != 0 {
+            umay_ops_panic_disarm()
+            dealloc(env)
+            let empty = Bytes::from_str("")
+            let dummy = Request { method: empty, target: empty, version: empty, headers: empty, body: empty, pattern: empty }
+            let mut ctx = UminContext::new(dummy)
+            ctx.json_error(500, "internal server error")
+            return ctx.res
+        }
+        let res = self.dispatch(req)
+        umay_ops_panic_disarm()
+        dealloc(env)
+        return res
+    }
+
+    pub fn handle_raw(&self, raw: Bytes) -> Response {
+        let req = parse_request(raw)
+        if req.target().is_empty() {
+            let mut ctx = UminContext::new(req)
+            ctx.json_error(400, "bad request")
+            return ctx.res
+        }
+        return self.dispatch_safe(req)
+    }
+
+    pub fn run_poll(&self, port: u16, max_conns: usize) -> i32 {
+        let cap = if max_conns == 0usize { 128usize } else { max_conns }
+        let server = tcp_socket()
+        let addr = address(port)
+        if socket_is_closed(&server) || !socket_set_reuseaddr(&server) || !socket_bind(&server, &addr) || !socket_listen(&server, 128) || !umay_ops_set_nonblock(server.fd) {
+            eprintln("umin: cannot open port")
+            socket_close(&server)
+            release_address(addr)
+            return 1
+        }
+        release_address(addr)
+        let sig_state = umay_ops_block_shutdown_signals()
+        let nfds = cap + 1usize
+        let pfds = alloc(nfds * 8usize)
+        let ce = sizeof(UminPollConn)
+        let conns = alloc(cap * ce)
+        let date = alloc(40usize)
+        let mut date_sec: i64 = -1i64
+        let req_cap = HTTP_MAX_REQUEST as usize
+
+        unsafe {
+            write_u32(pfds, server.fd as u32)
+            write_u16((pfds as usize + 4usize) as *mut u8, 1u16)
+            write_u16((pfds as usize + 6usize) as *mut u8, 0u16)
+        }
+        let mut s: usize = 0usize
+        while s < cap {
+            unsafe {
+                let p = (conns as usize + s * ce) as *mut UminPollConn
+                *p = UminPollConn { fd: -1isize, buf: 0 as *mut u8, len: 0usize, last_ms: 0i64 }
+                let pfd = (pfds as usize + (s + 1usize) * 8usize) as *mut u8
+                write_u32(pfd, 4294967295u32)
+                write_u16((pfd as usize + 4usize) as *mut u8, 0u16)
+                write_u16((pfd as usize + 6usize) as *mut u8, 0u16)
+            }
+            s = s + 1usize
+        }
+
+        while true {
+            if umay_ops_shutdown_pending(sig_state) {
+                break
+            }
+            let rc = umay_ops_poll_fds(pfds, nfds, 100)
+            if umay_ops_shutdown_pending(sig_state) || rc < 0 {
+                break
+            }
+            let now_ms = monotonic_ms()
+            let lrev = read_u16(unsafe { (pfds as usize + 6usize) as *const u8 })
+            if (lrev & 1u16) != 0u16 {
+                while true {
+                    let conn = socket_accept(&server)
+                    if socket_is_closed(&conn) || (conn.fd as i32) < 0 {
+                        break
+                    }
+                    let _ = socket_set_nodelay(&conn)
+                    if !umay_ops_set_nonblock(conn.fd) {
+                        socket_close(&conn)
+                        continue
+                    }
+                    let mut placed = false
+                    let mut k: usize = 0usize
+                    while k < cap {
+                        let cur = unsafe { *((conns as usize + k * ce) as *const UminPollConn) }
+                        if cur.fd < 0isize {
+                            let cbuf = alloc(req_cap)
+                            unsafe {
+                                let wptr = (conns as usize + k * ce) as *mut UminPollConn
+                                *wptr = UminPollConn { fd: conn.fd, buf: cbuf, len: 0usize, last_ms: now_ms }
+                                let pfd = (pfds as usize + (k + 1usize) * 8usize) as *mut u8
+                                write_u32(pfd, conn.fd as u32)
+                                write_u16((pfd as usize + 4usize) as *mut u8, 1u16)
+                                write_u16((pfd as usize + 6usize) as *mut u8, 0u16)
+                            }
+                            placed = true
+                            break
+                        }
+                        k = k + 1usize
+                    }
+                    if !placed {
+                        socket_close(&conn)
+                    }
+                }
+            }
+            let mut i: usize = 0usize
+            while i < cap {
+                let mut cur = unsafe { *((conns as usize + i * ce) as *const UminPollConn) }
+                if cur.fd < 0isize {
+                    i = i + 1usize
+                    continue
+                }
+                let rev = read_u16(unsafe { (pfds as usize + (i + 1usize) * 8usize + 6usize) as *const u8 })
+                let mut close_it = false
+                if (rev & 24u16) != 0u16 {
+                    close_it = true
+                } else if (rev & 1u16) != 0u16 {
+                    let sock = Socket { fd: cur.fd }
+                    let space = req_cap - cur.len
+                    if space == 0usize {
+                        close_it = true
+                    } else {
+                        let got = socket_read(&sock, unsafe { (cur.buf as usize + cur.len) as *mut u8 }, space)
+                        if got == 0i64 || (got < 0i64 && !umay_ops_is_wouldblock()) {
+                            close_it = true
+                        } else if got > 0i64 {
+                            cur.len = cur.len + (got as usize)
+                            cur.last_ms = now_ms
+                            let complete = gin_request_complete(cur.buf as *const u8, cur.len, req_cap)
+                            if complete != 0 {
+                                let mut res = Response::new(413)
+                                let mut keep_alive = false
+                                if complete > 0 {
+                                    let req = parse_request(Bytes::view(cur.buf as *const u8, cur.len))
+                                    if req.target().is_empty() {
+                                        let mut ctx = UminContext::new(req)
+                                        ctx.json_error(400, "bad request")
+                                        res = ctx.res
+                                    } else {
+                                        keep_alive = wants_keep_alive(&req)
+                                        res = self.dispatch_safe(req)
+                                    }
+                                }
+                                let now = unix_now()
+                                if now != date_sec {
+                                    let _ = http_date(now, date)
+                                    date_sec = now
+                                }
+                                let ok = write_response(&sock, &res, Bytes::view(date as *const u8, 29usize), keep_alive)
+                                if !ok || !keep_alive {
+                                    close_it = true
+                                } else {
+                                    cur.len = 0usize
+                                    cur.last_ms = monotonic_ms()
+                                }
+                            }
+                            unsafe {
+                                let wptr = (conns as usize + i * ce) as *mut UminPollConn
+                                *wptr = cur
+                            }
+                        }
+                    }
+                } else if now_ms - cur.last_ms > 5000i64 {
+                    close_it = true
+                }
+                if close_it {
+                    let ccur = unsafe { *((conns as usize + i * ce) as *const UminPollConn) }
+                    let s2 = Socket { fd: ccur.fd }
+                    socket_close(&s2)
+                    if unsafe { ccur.buf as usize } != 0usize {
+                        dealloc(ccur.buf)
+                    }
+                    unsafe {
+                        let wptr = (conns as usize + i * ce) as *mut UminPollConn
+                        *wptr = UminPollConn { fd: -1isize, buf: 0 as *mut u8, len: 0usize, last_ms: 0i64 }
+                        let pfd = (pfds as usize + (i + 1usize) * 8usize) as *mut u8
+                        write_u32(pfd, 4294967295u32)
+                        write_u16((pfd as usize + 4usize) as *mut u8, 0u16)
+                        write_u16((pfd as usize + 6usize) as *mut u8, 0u16)
+                    }
+                }
+                i = i + 1usize
+            }
+        }
+        let mut c: usize = 0usize
+        while c < cap {
+            let cur = unsafe { *((conns as usize + c * ce) as *const UminPollConn) }
+            if cur.fd >= 0isize {
+                let s2 = Socket { fd: cur.fd }
+                socket_close(&s2)
+            }
+            if unsafe { cur.buf as usize } != 0usize {
+                dealloc(cur.buf)
+            }
+            c = c + 1usize
+        }
+        dealloc(date)
+        dealloc(conns)
+        dealloc(pfds)
+        socket_close(&server)
+        umay_ops_finish_shutdown(sig_state)
+        return 0
+    }
+
+    // Default production runner: Linux O(1) epoll with automatic poll() fallback.
+    pub fn run(&self, port: u16) -> i32 = self.run_epoll(port, 1024usize)
+
+    pub fn run_epoll(&self, port: u16, max_conns: usize) -> i32 {
+        let epfd = umay_epoll_create()
+        if epfd < 0 {
+            return self.run_poll(port, max_conns)
+        }
+        let cap = if max_conns == 0usize { 1024usize } else { max_conns }
+        let server = tcp_socket()
+        let addr = address(port)
+        if socket_is_closed(&server) || !socket_set_reuseaddr(&server) || !socket_bind(&server, &addr) || !socket_listen(&server, 512) || !umay_ops_set_nonblock(server.fd) {
+            eprintln("umin: cannot open epoll port")
+            umay_epoll_close(epfd)
+            socket_close(&server)
+            release_address(addr)
+            return 1
+        }
+        release_address(addr)
+        if !umay_epoll_add(epfd, server.fd, 0u64) {
+            umay_epoll_close(epfd)
+            socket_close(&server)
+            return 1
+        }
+        let sig_state = umay_ops_block_shutdown_signals()
+        let ce = sizeof(UminPollConn)
+        let conns = alloc(cap * ce)
+        let max_ev = 64usize
+        let events = alloc(max_ev * umay_epoll_event_stride())
+        let date = alloc(40usize)
+        let mut date_sec: i64 = -1i64
+        let req_cap = HTTP_MAX_REQUEST as usize
+        let mut s: usize = 0usize
+        while s < cap {
+            unsafe {
+                let p = (conns as usize + s * ce) as *mut UminPollConn
+                *p = UminPollConn { fd: -1isize, buf: 0 as *mut u8, len: 0usize, last_ms: 0i64 }
+            }
+            s = s + 1usize
+        }
+        while true {
+            if umay_ops_shutdown_pending(sig_state) {
+                break
+            }
+            let ready = umay_epoll_wait(epfd, events, max_ev as i32, 100)
+            if umay_ops_shutdown_pending(sig_state) || ready < 0 {
+                break
+            }
+            let now_ms = monotonic_ms()
+            let mut ei: usize = 0usize
+            while ei < (ready as usize) {
+                let flags = umay_epoll_event_events(events as *const u8, ei)
+                let tag = umay_epoll_event_data(events as *const u8, ei)
+                if tag == 0u64 {
+                    while true {
+                        let conn = socket_accept(&server)
+                        if socket_is_closed(&conn) || (conn.fd as i32) < 0 {
+                            break
+                        }
+                        let _ = socket_set_nodelay(&conn)
+                        if !umay_ops_set_nonblock(conn.fd) {
+                            socket_close(&conn)
+                            continue
+                        }
+                        let mut placed = false
+                        let mut k: usize = 0usize
+                        while k < cap {
+                            let cur = unsafe { *((conns as usize + k * ce) as *const UminPollConn) }
+                            if cur.fd < 0isize {
+                                let cbuf = alloc(req_cap)
+                                if umay_epoll_add(epfd, conn.fd, (k + 1usize) as u64) {
+                                    unsafe {
+                                        let wptr = (conns as usize + k * ce) as *mut UminPollConn
+                                        *wptr = UminPollConn { fd: conn.fd, buf: cbuf, len: 0usize, last_ms: now_ms }
+                                    }
+                                    placed = true
+                                } else {
+                                    dealloc(cbuf)
+                                }
+                                break
+                            }
+                            k = k + 1usize
+                        }
+                        if !placed {
+                            socket_close(&conn)
+                        }
+                    }
+                } else {
+                    let slot = (tag as usize) - 1usize
+                    if slot < cap {
+                        let mut cur = unsafe { *((conns as usize + slot * ce) as *const UminPollConn) }
+                        if cur.fd >= 0isize {
+                            let mut close_it = false
+                            if (flags & 24u32) != 0u32 {
+                                close_it = true
+                            } else if (flags & 1u32) != 0u32 {
+                                let sock = Socket { fd: cur.fd }
+                                let space = req_cap - cur.len
+                                if space == 0usize {
+                                    close_it = true
+                                } else {
+                                    let got = socket_read(&sock, unsafe { (cur.buf as usize + cur.len) as *mut u8 }, space)
+                                    if got == 0i64 || (got < 0i64 && !umay_ops_is_wouldblock()) {
+                                        close_it = true
+                                    } else if got > 0i64 {
+                                        cur.len = cur.len + (got as usize)
+                                        cur.last_ms = now_ms
+                                        let complete = gin_request_complete(cur.buf as *const u8, cur.len, req_cap)
+                                        if complete != 0 {
+                                            let mut res = Response::new(413)
+                                            let mut keep_alive = false
+                                            if complete > 0 {
+                                                let req = parse_request(Bytes::view(cur.buf as *const u8, cur.len))
+                                                if req.target().is_empty() {
+                                                    let mut ctx = UminContext::new(req)
+                                                    ctx.json_error(400, "bad request")
+                                                    res = ctx.res
+                                                } else {
+                                                    keep_alive = wants_keep_alive(&req)
+                                                    res = self.dispatch_safe(req)
+                                                }
+                                            }
+                                            let now = unix_now()
+                                            if now != date_sec {
+                                                let _ = http_date(now, date)
+                                                date_sec = now
+                                            }
+                                            let ok = write_response(&sock, &res, Bytes::view(date as *const u8, 29usize), keep_alive)
+                                            if !ok || !keep_alive {
+                                                close_it = true
+                                            } else {
+                                                cur.len = 0usize
+                                                cur.last_ms = monotonic_ms()
+                                            }
+                                        }
+                                        unsafe {
+                                            let wptr = (conns as usize + slot * ce) as *mut UminPollConn
+                                            *wptr = cur
+                                        }
+                                    }
+                                }
+                            }
+                            if close_it {
+                                let ccur = unsafe { *((conns as usize + slot * ce) as *const UminPollConn) }
+                                let _ = umay_epoll_del(epfd, ccur.fd)
+                                let s2 = Socket { fd: ccur.fd }
+                                socket_close(&s2)
+                                if unsafe { ccur.buf as usize } != 0usize {
+                                    dealloc(ccur.buf)
+                                }
+                                unsafe {
+                                    let wptr = (conns as usize + slot * ce) as *mut UminPollConn
+                                    *wptr = UminPollConn { fd: -1isize, buf: 0 as *mut u8, len: 0usize, last_ms: 0i64 }
+                                }
+                            }
+                        }
+                    }
+                }
+                ei = ei + 1usize
+            }
+        }
+        let mut c: usize = 0usize
+        while c < cap {
+            let cur = unsafe { *((conns as usize + c * ce) as *const UminPollConn) }
+            if cur.fd >= 0isize {
+                let _ = umay_epoll_del(epfd, cur.fd)
+                let s2 = Socket { fd: cur.fd }
+                socket_close(&s2)
+            }
+            if unsafe { cur.buf as usize } != 0usize {
+                dealloc(cur.buf)
+            }
+            c = c + 1usize
+        }
+        dealloc(date)
+        dealloc(events)
+        dealloc(conns)
+        umay_epoll_close(epfd)
+        socket_close(&server)
+        umay_ops_finish_shutdown(sig_state)
+        return 0
+    }
+
+    // Handles a single HTTP/2 multiplexed connection using HPACK headers.
+    pub fn serve_h2_connection(&self, conn: &Socket) -> bool {
+        let pre = alloc(24usize)
+        let mut got: usize = 0usize
+        while got < 24usize {
+            let n = socket_read(conn, unsafe { (pre as usize + got) as *mut u8 }, 24usize - got)
+            if n <= 0i64 {
+                dealloc(pre)
+                return false
+            }
+            got = got + (n as usize)
+        }
+        let ok = h2_is_preface(Bytes::view(pre as *const u8, 24usize))
+        dealloc(pre)
+        if !ok {
+            return false
+        }
+        let sframe = h2_encode_settings_empty()
+        let _ = socket_write_all(conn, sframe.data, sframe.len)
+        dealloc(sframe.data as *mut u8)
+        let hdr = alloc(9usize)
+        while true {
+            let mut hg: usize = 0usize
+            while hg < 9usize {
+                let n = socket_read(conn, unsafe { (hdr as usize + hg) as *mut u8 }, 9usize - hg)
+                if n <= 0i64 {
+                    dealloc(hdr)
+                    return true
+                }
+                hg = hg + (n as usize)
+            }
+            let plen = h2_read_be24(hdr as *const u8, 0usize)
+            let kind = unsafe { read_byte((hdr as usize + 3usize) as *const u8) }
+            let flags = unsafe { read_byte((hdr as usize + 4usize) as *const u8) }
+            let sid = h2_read_be32(hdr as *const u8, 5usize) & 2147483647u32
+            let pbuf = alloc(plen + 1usize)
+            let mut pg: usize = 0usize
+            while pg < plen {
+                let n = socket_read(conn, unsafe { (pbuf as usize + pg) as *mut u8 }, plen - pg)
+                if n <= 0i64 {
+                    dealloc(pbuf)
+                    dealloc(hdr)
+                    return true
+                }
+                pg = pg + (n as usize)
+            }
+            let pay = Bytes::view(pbuf as *const u8, plen)
+            if kind == H2_SETTINGS && (flags & H2_FLAG_ACK) == 0u8 {
+                let ack = h2_encode_settings_ack()
+                let _ = socket_write_all(conn, ack.data, ack.len)
+                dealloc(ack.data as *mut u8)
+            } else if kind == H2_PING && (flags & H2_FLAG_ACK) == 0u8 {
+                let pa = h2_encode_ping_ack(pay)
+                let _ = socket_write_all(conn, pa.data, pa.len)
+                dealloc(pa.data as *mut u8)
+            } else if kind == H2_GOAWAY {
+                dealloc(pbuf)
+                dealloc(hdr)
+                return true
+            } else if kind == H2_HEADERS {
+                let hh = hpack_decode_headers(pay)
+                let method = if hh.method.is_empty() { Bytes::from_str("GET") } else { hh.method }
+                let path = if hh.path.is_empty() { Bytes::from_str("/") } else { hh.path }
+                let empty = Bytes::from_str("")
+                let req = Request { method, target: path, version: Bytes::from_str("HTTP/2"), headers: empty, body: empty, pattern: empty }
+                let res = self.dispatch_safe(req)
+                let end_h = res.body.len == 0usize
+                let hf = h2_encode_response_headers(sid, res.status, res.content_type, res.body.len, end_h)
+                let _ = socket_write_all(conn, hf.data, hf.len)
+                dealloc(hf.data as *mut u8)
+                if !end_h {
+                    let df = h2_encode_data(sid, res.body, true)
+                    let _ = socket_write_all(conn, df.data, df.len)
+                    dealloc(df.data as *mut u8)
+                }
+            }
+            dealloc(pbuf)
+        }
+        dealloc(hdr)
+        return true
+    }
+}
